@@ -1,0 +1,49 @@
+Task1
+
+pkill -f gzserver; pkill -f gzclient; pkill -f spawn_objects; pkill -f static_obstacles; pkill -f "lib/turtlebot3_gazebo/task"; sleep 2
+cd ~/ros2/final_ws
+colcon build --symlink-install
+source install/setup.bash
+ros2 launch turtlebot3_gazebo mapper.launch.py
+
+
+
+Task2
+
+-static-
+pkill -f gzserver; pkill -f gzclient; pkill -f spawn_objects; pkill -f static_obstacles; pkill -f "lib/turtlebot3_gazebo/task"; sleep 2
+cd ~/ros2/final_ws
+colcon build --symlink-install
+source install/setup.bash
+ros2 launch turtlebot3_gazebo navigator.launch.py static_obstacles:=true moving:=false
+
+-dynamic-
+pkill -f gzserver; pkill -f gzclient; pkill -f spawn_objects; pkill -f static_obstacles; pkill -f "lib/turtlebot3_gazebo/task"; sleep 2
+cd ~/ros2/final_ws
+colcon build --symlink-install
+source install/setup.bash
+ros2 launch turtlebot3_gazebo navigator.launch.py static_obstacles:=true moving:=true
+
+Task2_bonus
+
+-static-
+pkill -f gzserver; pkill -f gzclient; pkill -f spawn_objects; pkill -f static_obstacles; pkill -f "lib/turtlebot3_gazebo/task"; sleep 2
+cd ~/ros2/final_ws
+colcon build --symlink-install
+source install/setup.bash
+ros2 launch turtlebot3_gazebo navigator.launch.py static_obstacles:=true bonus:=true moving:=false
+
+-dynamic-
+pkill -f gzserver; pkill -f gzclient; pkill -f spawn_objects; pkill -f static_obstacles; pkill -f "lib/turtlebot3_gazebo/task"; sleep 2
+cd ~/ros2/final_ws
+colcon build --symlink-install
+source install/setup.bash
+ros2 launch turtlebot3_gazebo navigator.launch.py static_obstacles:=true bonus:=true moving:=true
+
+Task3
+
+pkill -f gzserver; pkill -f gzclient; pkill -f spawn_objects; pkill -f static_obstacles; pkill -f "lib/turtlebot3_gazebo/task"; sleep 2
+cd ~/ros2/final_ws
+colcon build --symlink-install
+source install/setup.bash
+ros2 launch turtlebot3_gazebo navigator.launch.py spawn_objects:=true

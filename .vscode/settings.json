@@ -1,0 +1,12 @@
+{
+  "cmake.sourceDirectory": "/home/lyh/ros2/final_ws/src/turtlebot3_gazebo",
+  "python-envs.defaultEnvManager": "ms-python.python:system",
+  "python.analysis.extraPaths": [
+    "/opt/ros/humble/local/lib/python3.10/dist-packages",
+    "/opt/ros/humble/lib/python3.10/site-packages"
+  ],
+  "python.autoComplete.extraPaths": [
+    "/opt/ros/humble/local/lib/python3.10/dist-packages",
+    "/opt/ros/humble/lib/python3.10/site-packages"
+  ]
+}

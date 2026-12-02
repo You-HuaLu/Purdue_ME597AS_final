@@ -1,0 +1,2007 @@
+#!/usr/bin/env python3
+
+import rclpy
+import math
+import heapq
+from collections import deque
+from rclpy.node import Node
+from sensor_msgs.msg import LaserScan
+from geometry_msgs.msg import Twist, PoseStamped, Point
+from visualization_msgs.msg import Marker, MarkerArray
+from nav_msgs.msg import Odometry
+import numpy as np
+from nav_msgs.msg import OccupancyGrid, Path
+from tf2_ros import TransformListener, Buffer, TransformException
+
+
+class Task1(Node):
+    """
+    Environment mapping task.
+    """
+    def __init__(self):
+        super().__init__('task1_node')
+        self.ranges = None
+        self.min_angle = None
+        self.max_angle = None
+        self.angle_increment = None
+        self.min_range = None
+        self.max_range = None
+        self.front_dist = None
+        self.last_scan_time = None
+        self.last_odom_time = None
+        self.move_start_time = None
+        self.x = None
+        self.y = None
+        self.start_x = None
+        self.start_y = None
+        self.distance_traveled = 0.0
+        self.yaw = None
+        self.turn_start_yaw = None
+        self.target_x = None
+        self.target_y = None
+        self.waypoints = [
+            (0.5, 0.0),
+            (0.5, 0.5),
+            (1.0, 0.5)
+        ]
+        self.map_data = None
+        self.map_width = None
+        self.map_height = None
+        self.map_resolution = None
+        self.map_origin_x = None
+        self.map_origin_y = None
+        self.map_grid = None
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
+        self.waypoint_index = 0
+        
+        self.current_path = []
+        self.path_index = 0
+        self.current_goal = None
+        self.completed_goals = []
+        self.full_path = []
+        self.recovery_mode = False
+        self.recovery_start_yaw = None
+        self.has_frontiers = False
+        self.recovery_count = 0
+        self.max_recovery_count = 4
+        
+        self.nav_mode = 'explore'  # Original setting preserved (new coverage state machine below)
+
+        # Coverage-driven exploration configuration (ROS parameters can be overridden at launch)
+        self.declare_parameter('inflation_radius', 0.18)
+        self.declare_parameter('information_radius', 1.00)
+        self.declare_parameter('initial_turn_speed', 0.30)
+        self.declare_parameter('front_stop_distance', 0.32)
+        self.declare_parameter('wall_follow_speed', 0.08)
+        self.declare_parameter('wall_follow_limit', 50.0)
+        self.declare_parameter('observe_timeout', 12.0)
+        self.declare_parameter('observe_min_wait', 5.0)  # NEW: mandatory stationary observation after reaching a goal
+        self.declare_parameter('goal_tolerance', 0.05)  # NEW: final goal tolerance, meters (waypoints remain at 0.08m)
+        # NEW: startup figure-eight and LiDAR-guided active probing.
+        self.declare_parameter('figure8_speed', 0.11)
+        self.declare_parameter('figure8_turn_rate', 0.42)
+        self.declare_parameter('figure8_min_clearance', 0.34)
+        self.declare_parameter('probe_speed', 0.09)
+        self.declare_parameter('probe_step', 0.20)
+        self.declare_parameter('probe_max_distance', 0.90)
+        self.declare_parameter('probe_clearance', 0.24)
+        self.declare_parameter('probe_horizon', 0.55)
+        self.declare_parameter('probe_min_gain', 8)
+
+        self.inflation_radius = float(self.get_parameter('inflation_radius').value)
+        self.information_radius = float(self.get_parameter('information_radius').value)
+        self.front_stop_distance = float(self.get_parameter('front_stop_distance').value)
+        # ORIGINAL: self.state = 'INITIAL_SCAN'  # INITIAL_SCAN -> PLAN -> NAVIGATE -> OBSERVE
+        self.state = 'INITIAL_8'  # NEW: INITIAL_8 -> PLAN -> NAVIGATE/PROBE -> OBSERVE
+        self.map_seq = 0
+        self.map_changed = False
+        self.map_generation = 0
+        self.plan_generation = -1
+        self.passable_mask = None
+        self.plan_required = True
+        self.active_cell_path = []
+        self.last_path_publish_time = None
+        self.yaw_previous = None
+        self.yaw_accumulated = 0.0
+        self.initial_scan_map_seq = None
+        self.observe_start_time = None
+        self.observe_map_seq = 0
+        self.wall_start_time = None
+        self.wall_last_replan_seq = -1
+        self.wall_episodes = 0
+        self.max_wall_episodes = 3
+        self.bad_goals = {}  # (world_x,world_y) : last failed map generation
+        self.completed_goal_generations = []  # (world goal, generation reached)
+        self.last_goal = None
+        self.last_goal_generation = -1
+        self.last_goal_start_time = None
+        self.last_goal_start_pos = None
+        self.stuck_check_time = None
+        self.stuck_check_pos = None
+        self.path_pub = self.create_publisher(Path, '/global_plan', 10)
+        self.goal_pub = self.create_publisher(Marker, '/frontier_goal', 10)
+        self.probe_pub = self.create_publisher(Marker, '/probe_direction', 10)
+        self.figure8_lobe = 0
+        self.figure8_lobe_yaw = 0.0
+        self.figure8_prev_yaw = None
+        self.figure8_started = None
+        self.figure8_finished_map_seq = None
+        self.figure8_fallback = False
+        self.probe_heading = None  # heading in map frame
+        self.probe_origin = None
+        self.probe_step_origin = None
+        self.probe_start_time = None
+        self.probe_start_generation = -1
+        self.probe_attempts = 0
+        self.probe_attempt_generation = -1
+        self.last_probe_map_pos = None
+        self.last_probe_map_gen = -1
+        self.wall_last_replan_generation = -1
+        
+        #odometry subscriber
+        self.odom_subscriber = self.create_subscription(Odometry, '/odom', self.odom_callback, 10)
+        
+        # velocity publisher
+        self.vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+
+        #laser scan subscriber
+        self.scan_subscriber = self.create_subscription(LaserScan, '/scan', self.scan_callback, 10)
+        
+        self.timer = self.create_timer(0.1, self.timer_cb)
+        
+        self.map_subscriber = self.create_subscription(OccupancyGrid, '/map', self.map_callback, 10)
+        
+    def legacy_timer_cb(self):
+        
+        if self.ranges is None:
+            self.robot_move(0.0, 0.0)
+            return
+        
+        if self.last_scan_time is None:
+            self.robot_move(0.0, 0.0)
+            return
+
+        elapsed_time = (
+            self.get_clock().now() - self.last_scan_time
+        ).nanoseconds / 1e9
+        
+        if elapsed_time > 1.0:
+            self.get_logger().warn('LiDAR timeout', throttle_duration_sec=1)
+            self.robot_move(0.0, 0.0)
+            return
+        
+        if self.last_odom_time is None:
+            self.robot_move(0.0, 0.0)
+            return
+        
+        odom_elapsed = (
+            self.get_clock().now() - self.last_odom_time
+        ).nanoseconds / 1e9
+        
+        if odom_elapsed > 1.0:
+            self.get_logger().warn('Odometry timeout', throttle_duration_sec=1)
+            self.robot_move(0.0, 0.0)
+            return
+        
+        if self.nav_mode == 'explore':
+            if self.recovery_mode:
+                
+                if self.current_goal is not None and self.current_path:
+                    self.robot_move(0.0, 0.0)
+                    self.recovery_mode = False
+                    self.recovery_start_yaw = None
+                    return
+                
+                self.perform_recovery_rotation()
+                return
+            if not self.check_front_obstacle():
+                self.robot_move(0.0, 0.0)
+                return
+            
+            if self.current_path and not self.check_current_path():
+                self.robot_move(0.0, 0.0)
+                self.get_logger().warn('Current path is invalid, waiting for replacing', throttle_duration_sec = 2)
+                
+                self.current_goal = None
+                self.current_path = []
+                self.full_path = []
+                self.path_index = 0
+                return
+            if self.current_goal is not None and self.current_path:
+                
+                if not self.check_front_obstacle():
+                    self.robot_move(0.0, 0.0)
+                    return
+                
+                if self.path_index < len(self.current_path):
+                    robot_pose = self.get_robot_pose_in_map()
+
+                    if robot_pose is None:
+                        self.robot_move(0.0, 0.0)
+                        return
+
+                    robot_x, robot_y, robot_yaw = robot_pose
+                    target_x, target_y = self.current_path[self.path_index]
+
+                    if not self.check_segment_passable(
+                        robot_x, robot_y, target_x, target_y
+                    ):
+                        self.robot_move(0.0, 0.0)
+
+                        self.get_logger().warn(
+                            'Next path segment is unsafe, waiting for replanning',
+                            throttle_duration_sec=2
+                        )
+
+                        self.current_goal = None
+                        self.current_path = []
+                        self.full_path = []
+                        self.path_index = 0
+                        return
+
+                path_finished = self.follow_path()
+
+                if path_finished:
+                    self.reach_current_goal()
+            else:
+                self.robot_move(0.0, 0.0)
+                
+                if self.should_start_recovery():
+                    self.recovery_mode = True
+                    self.perform_recovery_rotation()
+
+            return
+
+        # # Step 1: Extract front sector (approximately +/- 15 degrees)
+        # front_ranges = self.ranges[0:16] + self.ranges[345:360]
+
+        # # Step 2: Filter invalid measurements
+        # valid_front_ranges = [
+        #     x for x in front_ranges
+        #     if math.isfinite(x)
+        #     and self.min_range <= x <= self.max_range
+        # ]
+
+        # # Step 3: Find the nearest obstacle
+        # if len(valid_front_ranges) > 0:
+        #     self.front_dist = min(valid_front_ranges)
+        # else:
+        #     self.front_dist = None
+
+        # Step 4: Display the result
+        if self.front_dist is not None:
+            self.get_logger().info(
+                f'Front distance: {self.front_dist:.2f} m',
+                throttle_duration_sec=1
+            )
+        else:
+            self.get_logger().info(
+                'Invalid front distance',
+                throttle_duration_sec=1
+            )
+            
+        # cmd_vel = Twist()
+        
+        # if self.front_dist is not None and self.front_dist > 0.5:
+        #     if self.move_start_time is None:
+        #         self.move_start_time = self.get_clock().now()
+            
+        #     move_elapsed = (self.get_clock().now() - self.move_start_time).nanoseconds / 1e9
+                
+        #     if move_elapsed < 2.0:
+        #         cmd_vel.linear.x = 0.1
+        #         cmd_vel.angular.z = 0.0
+        #     else:
+        #         cmd_vel.linear.x = 0.0
+        #         cmd_vel.angular.z = 0.0
+
+        # self.vel_pub.publish(cmd_vel)
+        # if self.front_dist is not None and self.front_dist > 0.5:
+        #     if self.move_start_time is None:
+        #         self.move_start_time = self.get_clock().now()
+        #     move_elapsed = (
+        #         self.get_clock().now() - self.move_start_time
+        #     ).nanoseconds / 1e9
+            
+        #     if move_elapsed < 2.0:
+        #         self.robot_move(0.1, 0.0)
+        #     else:
+        #         self.robot_move(0.0, 0.0)
+        # else:
+        #     self.robot_move(0.0, 0.0)
+        
+        if self.front_dist is None or self.front_dist <= 0.5:
+            self.robot_move(0.0, 0.0)
+            return
+
+        if self.x is None or self.y is None:
+            self.robot_move(0.0, 0.0)
+            return
+
+        # if self.target_x is None and self.target_y is None:
+        #     self.target_x = self.x + 1.3
+        #     self.target_y = self.y + 1.3
+
+        # self.move_to_target(self.target_x, self.target_y)
+        
+        if self.waypoint_index >= len(self.waypoints):
+            self.robot_move(0.0, 0.0)
+            return
+
+        target_x, target_y = self.waypoints[self.waypoint_index]
+        reached = self.move_to_target(target_x, target_y)
+        
+        if reached:
+            self.get_logger().debug(f'Reached waypoint {self.waypoint_index + 1}: ({target_x}, {target_y})', throttle_duration_sec=1)
+            self.waypoint_index += 1
+
+    def robot_move(self, linear_speed, angular_speed):
+        cmd_vel = Twist()
+        cmd_vel.linear.x = linear_speed
+        cmd_vel.angular.z = angular_speed
+        self.vel_pub.publish(cmd_vel)
+
+    def scan_callback(self, msg):
+        # Store the latest LiDAR data
+        self.ranges = msg.ranges
+        self.min_angle = msg.angle_min
+        self.max_angle = msg.angle_max
+        self.angle_increment = msg.angle_increment
+        self.min_range = msg.range_min
+        self.max_range = msg.range_max
+        self.last_scan_time = self.get_clock().now()
+        
+        front_ranges = self.ranges[0:16] + self.ranges[345:360]
+        
+        valid_front_ranges = [
+            x for x in front_ranges
+            if math.isfinite(x) and self.min_range <= x <= self.max_range
+        ]
+        
+        if valid_front_ranges:
+            self.front_dist = min(valid_front_ranges)
+        else:
+            self.front_dist = None
+
+    def odom_callback(self, msg):
+        # Store the initial position and orientation of the robot
+        self.x = msg.pose.pose.position.x
+        self.y = msg.pose.pose.position.y
+        qz= msg.pose.pose.orientation.z
+        qw= msg.pose.pose.orientation.w
+        self.last_odom_time = self.get_clock().now()
+        # Convert quaternion to yaw angle
+        self.yaw = 2 * math.atan2(qz , qw)
+        
+        #make sure start_x and start_y are initialized
+        if self.start_x is None and self.start_y is None: 
+            self.start_x = self.x
+            self.start_y = self.y
+            
+        self.distance_traveled = math.sqrt((self.x - self.start_x) ** 2 + (self.y - self.start_y) ** 2)
+        
+        
+        #logger info
+        self.get_logger().debug(f'Distance traveled: {self.distance_traveled:.2f} m', throttle_duration_sec=1)
+        self.get_logger().debug(f'Current position: x={self.x:.2f}, y={self.y:.2f}, yaw={math.degrees(self.yaw):.2f} deg', throttle_duration_sec=1)
+
+    def move_to_target(self, target_x, target_y):
+        if self.x is None or self.y is None or self.yaw is None:
+            self.robot_move(0.0, 0.0)
+            return False
+        
+        distance_error = math.sqrt((target_x - self.x) ** 2 + (target_y - self.y) ** 2)
+        # ORIGINAL: if distance_error < 0.08:
+        if distance_error < tolerance:
+            self.robot_move(0.0, 0.0)
+            return True
+        
+        target_yaw = math.atan2(target_y - self.y, target_x - self.x)
+        yaw_error = target_yaw - self.yaw
+        yaw_error = math.atan2(math.sin(yaw_error), math.cos(yaw_error))  # Normalize to [-pi, pi]
+        
+        # control gain
+        kp_v= 0.5
+        kp_w = 1.5
+        v_max = 0.6
+        w_max = 0.3
+        linear_speed = kp_v * distance_error
+        angular_speed = kp_w * yaw_error
+        linear_speed = min(v_max, linear_speed)
+        angular_speed = np.clip(angular_speed, -w_max, w_max)
+        
+        if abs(yaw_error) > math.radians(15):
+            linear_speed = 0.0  # Stop moving forward if the yaw error is too large
+            
+        self.robot_move(linear_speed, angular_speed)
+        return False
+
+    def legacy_map_callback(self, msg):
+        self.map_data = msg
+        self.map_width = msg.info.width
+        self.map_height = msg.info.height
+        self.map_resolution = msg.info.resolution
+        self.map_origin_x = msg.info.origin.position.x
+        self.map_origin_y = msg.info.origin.position.y
+        self.map_grid = np.array(msg.data).reshape((self.map_height, self.map_width))
+        
+        frontier_cells = self.find_frontier_cells()
+        self.get_logger().debug(f'Number of frontier cells: {len(frontier_cells)}', throttle_duration_sec=2)
+        
+        clusters = self.cluster_frontier_cells(frontier_cells)
+        
+        min_cluster_size = 5
+        valid_clusters = [cluster for cluster in clusters if len(cluster) >= min_cluster_size]
+        self.has_frontiers = len(valid_clusters) >0
+        self.get_logger().debug(f'Valid frontier clusters:{len(valid_clusters)}', throttle_duration_sec=2)
+        
+        centroids = self.get_frontier_centroids(valid_clusters)
+        
+        world_centroids = [self.map_to_world(centroid) for centroid in centroids]
+        self.get_logger().debug(f'First 3 world centroids: {world_centroids[:3]}', throttle_duration_sec=2)
+        
+        cluster_sizes = [len(cluster) for cluster in clusters]
+        if cluster_sizes:
+            self.get_logger().debug(f'Largest cluster: {max(cluster_sizes)}, Smallest cluster: {min(cluster_sizes)}', throttle_duration_sec=2)
+        self.get_logger().debug(f'Number of frontier clusters: {len(clusters)}', throttle_duration_sec=2)
+        
+        repre_cells = [self.find_repre_cell(cluster) for cluster in valid_clusters]
+        world_repre_cells = [self.map_to_world(cell) for cell in repre_cells]
+        self.get_logger().debug(f'First 3 representative world cells: {world_repre_cells[:3]}', throttle_duration_sec=2)
+        
+        # if repre_cells:
+        #     repre_cell = repre_cells[0]
+
+        #     safe_cells = self.find_safe_search_target(repre_cell, search_radius=10)
+
+        #     safe_goal = self.select_closest_safe_cell(repre_cell, safe_cells)
+
+        #     self.get_logger().info(f'Representative cell: {repre_cell}, Safe goal: {safe_goal}',throttle_duration_sec=2)
+        
+        safe_goals = []
+        for repre_cell in repre_cells:
+            safe_cells = self.find_safe_search_target(repre_cell, search_radius=10)
+            safe_goal = self.select_closest_safe_cell(repre_cell, safe_cells)
+            if safe_goal is not None:
+                safe_goals.append(safe_goal)
+                
+        self.get_logger().debug(f'Number of safe goals: {len(safe_goals)}', throttle_duration_sec=2)
+        
+        robot_pos = self.get_robot_position_in_map()
+        if robot_pos is not None:
+            robot_map_x, robot_map_y = robot_pos
+            start_cell = self.world_2_map(robot_map_x, robot_map_y)
+            if start_cell is not None:
+                sx, sy = start_cell
+                self.debug_start_clearance(start_cell)
+
+                self.get_logger().info(
+                    f'A* start occupancy: {self.map_grid[sy, sx]}, '
+                    f'start clearance valid: {self.check_cell_passable(start_cell)}',
+                    throttle_duration_sec=2
+                )
+            self.get_logger().debug(f'Robot map position: ({robot_map_x:.2f}, {robot_map_y:.2f}) m,'f'A* Start Cell: {start_cell}', throttle_duration_sec=2)
+            
+            if start_cell is not None and safe_goals:
+                best_goal = None
+                best_path = None
+                best_cost = float('inf')
+
+                for goal_cell in safe_goals:
+                    goal_world = self.map_to_world(goal_cell)
+
+                    if any(
+                        math.hypot(
+                            goal_world[0] - visited[0],
+                            goal_world[1] - visited[1]
+                        ) < 0.30
+                        for visited in self.completed_goals
+                    ):
+                        continue
+
+                    path = self.astar(start_cell, goal_cell)
+                    if path is not None:
+                        cost = len(path) - 1
+                        if cost < best_cost:
+                            best_cost = cost
+                            best_goal = goal_cell
+                            best_path = path
+
+                if best_goal is not None:
+                    self.get_logger().debug(f'Best goal: {best_goal}, Path cost: {best_cost} steps, 'f'Path length: {len(best_path)} cells',throttle_duration_sec=2)
+                    world_path = [self.map_to_world(cell) for cell in best_path]
+                    if self.current_goal is None:
+                        self.simplified_path = self.simplify_path(best_path)
+                        
+                        self.current_goal = self.map_to_world(best_goal)
+                        self.full_path = world_path
+                        self.current_path = [self.map_to_world(cell) for cell in self.simplified_path]
+                        self.path_index = 0
+                    self.get_logger().debug(f'First 5 world path cells: {world_path[:5]}', throttle_duration_sec=2)
+                else:
+                    self.get_logger().debug('No reachable frontier goal found', throttle_duration_sec=2)
+                    
+        robot_pose = self.get_robot_pose_in_map()
+        if robot_pose is not None:
+            robot_x, robot_y, robot_yaw = robot_pose
+            self.get_logger().debug(f'Robot pose in map: x={robot_x:.2f}, y={robot_y:.2f}, yaw={math.degrees(robot_yaw):.2f} deg', throttle_duration_sec=2)
+                
+    def find_frontier_cells(self):
+        if self.map_grid is None:
+            return []
+        
+        frontier_cells = []
+        for y in range(1, self.map_height - 1):
+            for x in range(1, self.map_width - 1):
+                if self.map_grid[y, x] == 0:  # Free space
+                    neighbors = [
+                        self.map_grid[y-1, x], self.map_grid[y+1, x],
+                        self.map_grid[y, x-1], self.map_grid[y, x+1]
+                    ]
+                    if any(n == -1 for n in neighbors):  # Unknown neighbor
+                        frontier_cells.append((x, y))
+        return frontier_cells
+    
+    def cluster_frontier_cells(self, frontier_cells):
+        frontier_cells = set(frontier_cells)
+        visited = set()
+        clusters = []  
+        
+        for cell in frontier_cells:
+            if cell in visited:
+                continue
+            
+            cluster = [cell]
+            visited.add(cell)
+            queue = [cell]
+            
+            while queue:
+                current = queue.pop(0)
+            
+                for neighbor in self.find_neighbors(current):
+                    if neighbor in frontier_cells and neighbor not in visited:
+                        visited.add(neighbor)
+                        cluster.append(neighbor)
+                        queue.append(neighbor)
+                        
+            clusters.append(cluster)
+        return clusters
+        
+    def find_neighbors(self, cell):
+        x, y = cell
+        neighbors = [
+            (x+1, y), (x-1, y),
+            (x, y+1), (x, y-1)
+        ]
+        neighbors = [
+            (nx, ny) for nx, ny in neighbors
+            if 0 <= nx < self.map_width and 0 <= ny < self.map_height
+        ]
+        return neighbors
+
+    def get_frontier_centroids(self, clusters):
+        centroids = []
+        for cluster in clusters:
+            if len(cluster) == 0:
+                continue
+            x_coords = [cell[0] for cell in cluster]
+            y_coords = [cell[1] for cell in cluster]
+            centroid_x = sum(x_coords) / len(cluster)
+            centroid_y = sum(y_coords) / len(cluster)
+            centroids.append((centroid_x, centroid_y))
+        return centroids
+    
+    def map_to_world(self, cell):
+        if self.map_resolution is None or self.map_origin_x is None or self.map_origin_y is None:
+            return None
+        
+        x_cell, y_cell = cell
+        world_x = self.map_origin_x + (x_cell + 0.5) * self.map_resolution
+        world_y = self.map_origin_y + (y_cell + 0.5) * self.map_resolution
+        return (world_x, world_y)
+
+    def find_repre_cell(self, cluster):
+        if len(cluster) == 0:
+            return None
+        x_coords = [cell[0] for cell in cluster]
+        y_coords = [cell[1] for cell in cluster]
+        centroid_x = sum(x_coords) / len(cluster)
+        centroid_y = sum(y_coords) / len(cluster)
+        
+        dist_cells = [(cell, math.sqrt((cell[0] - centroid_x) ** 2 + (cell[1] - centroid_y) ** 2)) for cell in cluster]
+        repre_cell = min(dist_cells, key=lambda x: x[1])[0]
+        return repre_cell
+    
+    def check_cell_passable(self, cell, safety_distance=0.20):
+        if self.map_grid is None or self.map_resolution is None:
+            return False
+
+        x, y = cell
+        radius_cell = math.ceil(safety_distance / self.map_resolution)
+
+        for dx in range(-radius_cell, radius_cell + 1):
+            for dy in range(-radius_cell, radius_cell + 1):
+
+                if dx**2 + dy**2 > radius_cell**2:
+                    continue
+
+                nx, ny = x + dx, y + dy
+
+                if not (0 <= nx < self.map_width and 0 <= ny < self.map_height):
+                    return False
+
+                if self.map_grid[ny, nx] != 0:
+                    return False
+
+        return True
+    
+    def find_safe_search_target(self, repre_cell, search_radius=5):
+        x, y = repre_cell
+        safe_cells = []
+        
+        for dx in range(-search_radius, search_radius + 1):
+            for dy in range(-search_radius, search_radius + 1):
+                nx, ny = x + dx, y + dy
+                
+                if not (0 <= nx < self.map_width and 0 <= ny < self.map_height):
+                    continue
+                
+                if self.check_cell_passable((nx, ny)):
+                    safe_cells.append((nx, ny))
+
+        return safe_cells if safe_cells else None
+    
+    def debug_start_clearance(self, start_cell, safety_distance=0.20):
+        if start_cell is None or self.map_grid is None:
+            return
+
+        x, y = start_cell
+        radius_cell = math.ceil(safety_distance / self.map_resolution)
+
+        free_count = 0
+        unknown_count = 0
+        occupied_count = 0
+
+        for dx in range(-radius_cell, radius_cell + 1):
+            for dy in range(-radius_cell, radius_cell + 1):
+
+                if dx**2 + dy**2 > radius_cell**2:
+                    continue
+
+                nx, ny = x + dx, y + dy
+
+                if not (0 <= nx < self.map_width and 0 <= ny < self.map_height):
+                    occupied_count += 1
+                    continue
+
+                value = self.map_grid[ny, nx]
+
+                if value == 0:
+                    free_count += 1
+                elif value == -1:
+                    unknown_count += 1
+                    distance = math.hypot(dx, dy) * self.map_resolution
+                    
+                    self.get_logger().debug(f'Unknown cell offset: dx={dx}, dy={dy},'f'distance={distance:.3f} m',throttle_duration_sec = 2)
+                else:
+                    occupied_count += 1
+
+        self.get_logger().debug(
+            f'Start clearance: free={free_count}, '
+            f'unknown={unknown_count}, occupied_or_boundary={occupied_count}',
+            throttle_duration_sec=2
+        )
+    
+    def select_closest_safe_cell(self, repre_cell, safe_cells):
+        if not safe_cells:
+            return None
+
+        closest_cell = min(
+            safe_cells,
+            key=lambda cell: math.sqrt(
+                (cell[0] - repre_cell[0]) ** 2 +
+                (cell[1] - repre_cell[1]) ** 2
+            )
+        )
+
+        return closest_cell
+    
+    def get_robot_position_in_map(self):
+        # transform = self.tf_buffer.lookup_transform('map', 'base_footprint', rclpy.time.Time())
+        # robot_x = transform.transform.translation.x
+        # robot_y = transform.transform.translation.y
+        # return robot_x, robot_y
+        try:
+            transform = self.tf_buffer.lookup_transform('map', 'base_footprint', rclpy.time.Time())
+            robot_x = transform.transform.translation.x
+            robot_y = transform.transform.translation.y
+            return (robot_x, robot_y)
+        except TransformException as e:
+            self.get_logger().warn(f'Transform lookup failed: {e}', throttle_duration_sec=1)
+            return None
+        
+    def world_2_map(self, world_x, world_y):
+        if self.map_resolution is None or self.map_origin_x is None or self.map_origin_y is None:
+            return None
+        
+        map_x = math.floor((world_x - self.map_origin_x) / self.map_resolution)
+        map_y = math.floor((world_y - self.map_origin_y) / self.map_resolution)
+        
+        if 0 <= map_x < self.map_width and 0 <= map_y < self.map_height:
+            return (map_x, map_y)
+        else:
+            return None
+    
+    def astar(self, start_cell, goal_cell):
+        # if start_cell is None or goal_cell is None:
+        #     return None
+        # if not self.check_cell_passable(start_cell) or not self.check_cell_passable(goal_cell):
+        #     return None
+        # if self.map_grid is None:
+        #     return None
+
+
+        
+        if self.map_grid is None:
+            return None
+        if start_cell is None or goal_cell is None:
+            return None
+        sx, sy = start_cell
+        
+        if not (0 <= sx < self.map_width and 0 <= sy < self.map_height):
+            return None
+        
+        if not self.check_cell_passable(start_cell):
+            return None
+        if not self.check_cell_passable(goal_cell):
+            return None
+        
+        if start_cell == goal_cell:
+            return [start_cell]
+        
+        open_set = set()
+        closed_set = set()
+        came_from = {}
+        
+        g_score = {start_cell: 0}
+        f_score = {start_cell: self.heuristic(start_cell, goal_cell)}
+        
+        open_set.add(start_cell)
+        
+        while open_set:
+            current = min(open_set, key=lambda cell: f_score.get(cell, float('inf')))
+            
+            if current == goal_cell:
+                return self.reconstruct_path(came_from, current)
+            
+            open_set.remove(current)
+            closed_set.add(current)
+            
+            for neighbor in self.find_neighbors(current):
+                if neighbor in closed_set or not self.check_cell_passable(neighbor):
+                    continue
+                
+                tentative_g_score = g_score[current] + 1
+                
+                # if neighbor not in open_set:
+                #     open_set.add(neighbor)
+                # elif tentative_g_score >= g_score.get(neighbor, float('inf')):
+                #     continue
+                
+                if tentative_g_score < g_score.get(neighbor, float('inf')):
+                    came_from[neighbor] = current
+                    g_score[neighbor] = tentative_g_score
+                    f_score[neighbor] = g_score[neighbor] + self.heuristic(neighbor, goal_cell)
+                    open_set.add(neighbor)
+        return None
+    
+    def heuristic(self, cell, goal_cell):
+        x1, y1 = cell
+        x2, y2 = goal_cell
+        h = abs(x1 - x2) + abs(y1 - y2)
+        return h
+    
+    def reconstruct_path(self, came_from, current):
+        total_path = [current]
+        while current in came_from:
+            current = came_from[current]
+            total_path.append(current)
+        total_path.reverse()
+        return total_path
+    
+    def simplify_path(self, path):
+        if path is None or len(path) <= 2:
+            return path
+
+        simplified = [path[0]]
+
+        for i in range(1, len(path) - 1):
+            prev_x, prev_y = path[i - 1]
+            curr_x, curr_y = path[i]
+            next_x, next_y = path[i + 1]
+
+            direction_1 = (
+                curr_x - prev_x,
+                curr_y - prev_y
+            )
+
+            direction_2 = (
+                next_x - curr_x,
+                next_y - curr_y
+            )
+
+            if direction_1 != direction_2:
+                simplified.append(path[i])
+
+        simplified.append(path[-1])
+        return simplified
+    
+    def get_robot_pose_in_map(self):
+        try:
+            transform = self.tf_buffer.lookup_transform('map', 'base_footprint', rclpy.time.Time())
+            
+            robot_x = transform.transform.translation.x
+            robot_y = transform.transform.translation.y
+            
+            qz = transform.transform.rotation.z
+            qw = transform.transform.rotation.w
+            robot_yaw = 2 * math.atan2(qz, qw)
+            return (robot_x, robot_y, robot_yaw)
+        
+        except TransformException as e:
+            self.get_logger().warn(f'Transform lookup failed: {e}', throttle_duration_sec=1)
+            return None
+    
+    def move_to_map_target(self, target_x, target_y, tolerance=0.08):
+        # NEW: keep intermediate waypoint tolerance independent from the final goal.
+        # ORIGINAL: def move_to_map_target(self, target_x, target_y):
+        robot_pose = self.get_robot_pose_in_map()
+        if robot_pose is None:
+            self.robot_move(0.0, 0.0)
+            return False
+        
+        robot_x, robot_y, robot_yaw = robot_pose
+        distance_error = math.sqrt((target_x - robot_x) ** 2 + (target_y - robot_y) ** 2)
+        
+        if distance_error < 0.08:
+            self.robot_move(0.0, 0.0)
+            return True
+        
+        target_yaw = math.atan2(target_y - robot_y, target_x - robot_x)
+        yaw_error = target_yaw - robot_yaw
+        yaw_error = math.atan2(math.sin(yaw_error), math.cos(yaw_error))
+        
+        kp_v = 0.5
+        kp_w = 1.5
+        v_max = 0.6
+        w_max = 0.3
+        
+        linear_speed = kp_v * distance_error
+        angular_speed = kp_w * yaw_error
+        
+        linear_speed = min(v_max, linear_speed)
+        angular_speed = np.clip(angular_speed, -w_max, w_max)
+        
+        if abs(yaw_error) > math.radians(15):
+            linear_speed = 0.0
+            
+        self.robot_move(linear_speed, angular_speed)
+        return False
+    
+    def follow_path(self):
+        if not self.current_path:
+            self.robot_move(0.0, 0.0)
+            return False
+        
+        if self.path_index >= len(self.current_path):
+            self.robot_move(0.0, 0.0)
+            return True
+        
+        target_x, target_y = self.current_path[self.path_index]
+        reached = self.move_to_map_target(target_x, target_y)
+        
+        if reached:
+            self.path_index += 1
+        return self.path_index >= len(self.current_path)
+    
+    def reach_current_goal(self):
+        self.robot_move(0.0, 0.0)
+        self.get_logger().debug(f'Finished current goal: {self.current_goal}')
+        
+        if self.current_goal is not None:
+            self.completed_goals.append(self.current_goal)
+        
+        self.current_goal = None
+        self.current_path = []
+        self.full_path = []
+        self.path_index = 0
+        self.recovery_count = 0
+        
+    def check_front_obstacle(self):
+        if self.front_dist is None:
+            return False
+        
+        if self.front_dist <= 0.35:
+            self.robot_move(0.0, 0.0)
+            self.get_logger().warn('Obstacle detected in front, distance: {:.2f} m'.format(self.front_dist))
+            return False
+        return True
+    
+    def check_current_path(self):
+        if not self.full_path:
+            return False
+
+        robot_pos = self.get_robot_position_in_map()
+        if robot_pos is None:
+            return False
+
+        robot_x, robot_y = robot_pos
+
+        closest_index = min(
+            range(len(self.full_path)),
+            key=lambda i: (
+                (self.full_path[i][0] - robot_x) ** 2
+                + (self.full_path[i][1] - robot_y) ** 2
+            )
+        )
+
+        start_index = max(0, closest_index - 2)
+
+        for i in range(start_index, len(self.full_path)):
+            world_x, world_y = self.full_path[i]
+            cell = self.world_2_map(world_x, world_y)
+
+            if cell is None:
+                return False
+
+            if not self.check_cell_passable(cell):
+                return False
+
+        return True
+    
+    def check_segment_passable(self, start_x, start_y, end_x, end_y):
+        if self.map_grid is None or self.map_resolution is None:
+            return False
+
+        distance = math.hypot(end_x - start_x, end_y - start_y)
+
+        step_size = self.map_resolution / 2.0
+        num_steps = max(1, math.ceil(distance / step_size))
+
+        for i in range(num_steps + 1):
+            t = i / num_steps
+
+            x = start_x + t * (end_x - start_x)
+            y = start_y + t * (end_y - start_y)
+
+            cell = self.world_2_map(x, y)
+
+            if cell is None:
+                return False
+
+            if not self.check_cell_passable(cell):
+                return False
+
+        return True
+    
+    def abort_recovery(self, reason):
+        self.robot_move(0.0, 0.0)
+
+        self.get_logger().warn(
+            f'Recovery aborted: {reason}',
+            throttle_duration_sec=2
+        )
+
+        self.recovery_mode = False
+        self.recovery_start_yaw = None
+
+        # Count failed attempts to prevent infinite recovery loops
+        self.recovery_count += 1
+    
+    def perform_recovery_rotation(self):
+        if self.yaw is None:
+            self.abort_recovery('Odometry yaw unavailable')
+            return False
+
+        robot_pos = self.get_robot_position_in_map()
+        if robot_pos is None:
+            self.abort_recovery('Map transform unavailable')
+            return False
+
+        robot_cell = self.world_2_map(*robot_pos)
+
+        if robot_cell is None or not self.check_cell_passable(robot_cell):
+            self.abort_recovery('Insufficient clearance for rotation')
+            return False
+
+        # Record the initial orientation
+        if self.recovery_start_yaw is None:
+            self.recovery_start_yaw = self.yaw
+
+        # Calculate the rotation angle
+        angle_rotated = math.atan2(
+            math.sin(self.yaw - self.recovery_start_yaw),
+            math.cos(self.yaw - self.recovery_start_yaw)
+        )
+
+        target_angle = math.radians(90)
+
+        if angle_rotated >= target_angle - math.radians(3):
+            self.robot_move(0.0, 0.0)
+            self.recovery_start_yaw = None
+            self.recovery_mode = False
+            self.recovery_count +=1
+            return True
+
+        # Rotate counterclockwise
+        self.robot_move(0.0, 0.2)
+        return False
+    
+    def should_start_recovery(self):
+        if self.map_grid is None:
+            return False
+
+        if not self.has_frontiers:
+            return False
+
+        if self.current_goal is not None or self.current_path:
+            return False
+
+        if self.recovery_mode:
+            return False
+
+        if self.recovery_count >= self.max_recovery_count:
+            return False
+
+        return True
+    
+    # =======================================================================
+    # Coverage-driven Frontier Exploration v2
+    # The original methods and comments above are retained for reference.
+    # The new /map callback ONLY caches the map. Navigation runs in timer_cb.
+    # =======================================================================
+
+    def map_callback(self, msg):
+        """Cache maps every ~5 s; do not interrupt the active goal on each update."""
+        grid = np.asarray(msg.data, dtype=np.int16).reshape((msg.info.height, msg.info.width))
+        changed = (self.map_grid is None or self.map_grid.shape != grid.shape
+                   or self.map_origin_x != msg.info.origin.position.x
+                   or self.map_origin_y != msg.info.origin.position.y
+                   or not np.array_equal(self.map_grid, grid))
+
+        self.map_data = msg
+        self.map_width = msg.info.width
+        self.map_height = msg.info.height
+        self.map_resolution = msg.info.resolution
+        self.map_origin_x = msg.info.origin.position.x
+        self.map_origin_y = msg.info.origin.position.y
+        self.map_grid = grid
+        self.map_seq += 1
+        self.map_changed = changed
+
+        if changed:
+            self.map_generation += 1
+            self.passable_mask = None  # Recalculate when planning
+            self.get_logger().debug(
+                f'Map changed: generation={self.map_generation}, '
+                f'free={np.count_nonzero(grid == 0)}, '
+                f'unknown={np.count_nonzero(grid == -1)}, '
+                f'occupied={np.count_nonzero(grid > 0)}')
+
+    def _build_passable_mask(self):
+        """One inflation calculation for the entire planning map.
+
+        A cell is traversable only when the robot footprint fits into known free
+        space. Unknown (-1) and occupied (>0) cells block the robot footprint.
+        """
+        free = (self.map_grid == 0)
+        radius = max(1, math.ceil(self.inflation_radius / self.map_resolution))
+        padded = np.pad(free, radius, mode='constant', constant_values=False)
+        safe = np.ones_like(free, dtype=bool)
+        h, w = free.shape
+        for dy in range(-radius, radius + 1):
+            for dx in range(-radius, radius + 1):
+                if dx * dx + dy * dy <= radius * radius:
+                    safe &= padded[radius + dy:radius + dy + h,
+                                   radius + dx:radius + dx + w]
+        self.passable_mask = safe
+
+    def _safe_cell(self, cell):
+        if cell is None or self.passable_mask is None:
+            return False
+        x, y = cell
+        return (0 <= x < self.map_width and 0 <= y < self.map_height
+                and bool(self.passable_mask[y, x]))
+
+    def _astar_fast(self, start_cell, goal_cell):
+        """NEW: 8-connected A* (diagonal cost sqrt(2), octile heuristic).
+
+        Retains inflated-footprint checking and disallows cutting diagonally
+        through two blocked side cells. ORIGINAL 4-connected method retained
+        below as comments for comparison.
+        """
+        if not self._safe_cell(start_cell) or not self._safe_cell(goal_cell):
+            return None
+        if start_cell == goal_cell:
+            return [start_cell]
+
+        def octile(a, b):
+            dx, dy = abs(a[0] - b[0]), abs(a[1] - b[1])
+            return max(dx, dy) + (math.sqrt(2) - 1) * min(dx, dy)
+
+        directions = [(-1, 0), (1, 0), (0, -1), (0, 1),
+                      (-1, -1), (-1, 1), (1, -1), (1, 1)]
+        pq = [(octile(start_cell, goal_cell), 0.0, start_cell)]
+        g_score = {start_cell: 0.0}
+        parent = {}
+        closed = set()
+        while pq:
+            _, g, current = heapq.heappop(pq)
+            if current in closed:
+                continue
+            if current == goal_cell:
+                return self.reconstruct_path(parent, current)
+            closed.add(current)
+            x, y = current
+            for dx, dy in directions:
+                neighbor = (x + dx, y + dy)
+                if neighbor in closed or not self._safe_cell(neighbor):
+                    continue
+                if dx and dy:
+                    # No corner cutting: both axis-adjacent cells must be safe.
+                    if not (self._safe_cell((x + dx, y)) and
+                            self._safe_cell((x, y + dy))):
+                        continue
+                step_cost = math.sqrt(2) if dx and dy else 1.0
+                cost = g + step_cost
+                if cost < g_score.get(neighbor, float('inf')):
+                    g_score[neighbor] = cost
+                    parent[neighbor] = current
+                    heapq.heappush(pq, (cost + octile(neighbor, goal_cell), cost, neighbor))
+        return None
+
+    # ORIGINAL _astar_fast (4-connected A*, preserved for reference):
+    #     def _astar_fast(self, start_cell, goal_cell):
+    #         """Same 4-connected A* as the original, with a heap and cached inflation."""
+    #         if not self._safe_cell(start_cell) or not self._safe_cell(goal_cell):
+    #             return None
+    #         if start_cell == goal_cell:
+    #             return [start_cell]
+    #         pq = [(self.heuristic(start_cell, goal_cell), 0, start_cell)]
+    #         g_score = {start_cell: 0}
+    #         parent = {}
+    #         closed = set()
+    #         while pq:
+    #             _, g, current = heapq.heappop(pq)
+    #             if current in closed:
+    #                 continue
+    #             if current == goal_cell:
+    #                 return self.reconstruct_path(parent, current)
+    #             closed.add(current)
+    #             for neighbor in self.find_neighbors(current):
+    #                 if neighbor in closed or not self._safe_cell(neighbor):
+    #                     continue
+    #                 cost = g + 1
+    #                 if cost < g_score.get(neighbor, float('inf')):
+    #                     g_score[neighbor] = cost
+    #                     parent[neighbor] = current
+    #                     heapq.heappush(
+    #                         pq, (cost + self.heuristic(neighbor, goal_cell), cost, neighbor))
+    #         return None
+
+
+    def _candidate_cells(self, cluster):
+        """Make a few safe viewpoints beside each frontier cluster, not on unknown."""
+        if not cluster:
+            return []
+        # Representative and frontier extremes provide multiple possible approaches.
+        representative = self.find_repre_cell(cluster)
+        cx = sum(x for x, _ in cluster) / len(cluster)
+        cy = sum(y for _, y in cluster) / len(cluster)
+        samples = [representative]
+        samples.extend([
+            min(cluster, key=lambda c: c[0]), max(cluster, key=lambda c: c[0]),
+            min(cluster, key=lambda c: c[1]), max(cluster, key=lambda c: c[1]),
+            min(cluster, key=lambda c: (c[0] - cx)**2 + (c[1] - cy)**2)
+        ])
+        candidates = []
+        used = set()
+        for fx, fy in samples:
+            # Search 0.5 m around the frontier; prefer a safe view near its boundary.
+            radius = min(10, max(1, int(0.50 / self.map_resolution)))
+            best = None
+            best_sq = float('inf')
+            for dy in range(-radius, radius + 1):
+                for dx in range(-radius, radius + 1):
+                    cell = (fx + dx, fy + dy)
+                    if cell in used or not self._safe_cell(cell):
+                        continue
+                    d2 = dx * dx + dy * dy
+                    if d2 < best_sq:
+                        best, best_sq = cell, d2
+            if best is not None and best not in used:
+                used.add(best)
+                candidates.append(best)
+        return candidates
+
+    def _information_gain(self, cell):
+        """Approximate visible unknown coverage, respecting mapped walls.
+
+        Sample unknown cells within 1 m; ray casting stops at any occupied cell.
+        This is a fast estimate rather than a full lidar sensor model.
+        """
+        x0, y0 = cell
+        radius = max(1, int(self.information_radius / self.map_resolution))
+        score = 0
+        # Sample every second cell to limit planner cost.
+        for dy in range(-radius, radius + 1, 2):
+            for dx in range(-radius, radius + 1, 2):
+                if dx * dx + dy * dy > radius * radius:
+                    continue
+                x, y = x0 + dx, y0 + dy
+                if not (0 <= x < self.map_width and 0 <= y < self.map_height):
+                    continue
+                if self.map_grid[y, x] != -1:
+                    continue
+                # A mapped occupied cell occludes this unknown cell.
+                steps = max(abs(dx), abs(dy))
+                occluded = False
+                for k in range(1, steps):
+                    px = x0 + round(dx * k / steps)
+                    py = y0 + round(dy * k / steps)
+                    if self.map_grid[py, px] > 0:
+                        occluded = True
+                        break
+                if not occluded:
+                    score += 1
+        return score
+
+    def _goal_blocked_recently(self, world_goal):
+        for (x, y), generation in self.completed_goal_generations:
+            if self.map_generation == generation and math.hypot(
+                    world_goal[0] - x, world_goal[1] - y) < 0.30:
+                return True
+        for (x, y), generation in self.bad_goals.items():
+            if self.map_generation - generation <= 2 and math.hypot(
+                    world_goal[0] - x, world_goal[1] - y) < 0.30:
+                return True
+        return False
+
+    def _select_coverage_goal(self):
+        """Rank viewpoints by expected information gain and A* travel distance."""
+        pose = self.get_robot_pose_in_map()
+        if pose is None:
+            return None
+        start_cell = self.world_2_map(pose[0], pose[1])
+        if start_cell is None:
+            return None
+        if self.passable_mask is None:
+            self._build_passable_mask()
+        if not self._safe_cell(start_cell):
+            self.get_logger().warn('Start cell is not traversable in inflated map')
+            return None
+
+        frontiers = self.find_frontier_cells()
+        clusters = [c for c in self.cluster_frontier_cells(frontiers) if len(c) >= 3]
+        self.get_logger().debug(
+            f'Frontier clusters: {len(clusters)}, candidate frontier cells: {len(frontiers)}')
+
+        options = []
+        for cluster in clusters:
+            for cell in self._candidate_cells(cluster):
+                world_goal = self.map_to_world(cell)
+                if self._goal_blocked_recently(world_goal):
+                    continue
+                gain = self._information_gain(cell)
+                if gain < 2:
+                    continue
+                rough_distance = math.hypot(cell[0] - start_cell[0],
+                                            cell[1] - start_cell[1]) * self.map_resolution
+                # Quick pre-ranking; exact A* cost calculated on shortlisted goals.
+                preliminary = gain / (0.5 + rough_distance)
+                options.append((preliminary, gain, cell, len(cluster)))
+
+        # Without any available frontier, wall follow until new map becomes informative.
+        options.sort(reverse=True)
+        best = None
+        best_score = -float('inf')
+        for _, gain, cell, cluster_size in options[:24]:
+            path = self._astar_fast(start_cell, cell)
+            if path is None:
+                continue
+            # ORIGINAL: distance_m = (len(path) - 1) * self.map_resolution
+            # NEW: geometric length accounts for diagonal sqrt(2) steps.
+            distance_m = sum(math.hypot(b[0]-a[0], b[1]-a[1])
+                             for a, b in zip(path, path[1:])) * self.map_resolution
+            score = gain / (0.5 + distance_m) + 0.15 * math.sqrt(cluster_size)
+            if score > best_score:
+                best_score = score
+                best = (cell, path, gain, distance_m, score)
+
+        if best is not None:
+            cell, path, gain, distance_m, score = best
+            self.get_logger().debug(
+                f'Coverage goal={cell}, gain={gain}, path={distance_m:.2f} m, '
+                f'utility={score:.2f}, shortlisted={min(24, len(options))}')
+        else:
+            self.get_logger().debug('No reachable valuable frontier; wall-follow fallback')
+        return best
+
+    def _publish_path(self, cell_path):
+        """RViz Add -> By topic -> /global_plan (nav_msgs/Path)."""
+        msg = Path()
+        msg.header.frame_id = 'map'
+        msg.header.stamp = self.get_clock().now().to_msg()
+        for cell in cell_path:
+            x, y = self.map_to_world(cell)
+            pose = PoseStamped()
+            pose.header = msg.header
+            pose.pose.position.x = x
+            pose.pose.position.y = y
+            pose.pose.orientation.w = 1.0
+            msg.poses.append(pose)
+        self.path_pub.publish(msg)
+
+    def _publish_goal(self, xy):
+        marker = Marker()
+        marker.header.frame_id = 'map'
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.ns = 'coverage_frontier'
+        marker.id = 0
+        marker.type = Marker.SPHERE
+        marker.action = Marker.ADD
+        marker.pose.position.x, marker.pose.position.y = xy
+        marker.pose.orientation.w = 1.0
+        marker.scale.x = marker.scale.y = marker.scale.z = 0.16
+        marker.color.r, marker.color.g, marker.color.b, marker.color.a = 1.0, 0.65, 0.0, 1.0
+        self.goal_pub.publish(marker)
+
+    def _clear_path(self):
+        self.active_cell_path = []
+        self.current_goal = None
+        self.current_path = []
+        self.full_path = []
+        self.path_index = 0
+        self._publish_path([])
+        delete_goal = Marker()
+        delete_goal.header.frame_id = 'map'
+        delete_goal.header.stamp = self.get_clock().now().to_msg()
+        delete_goal.ns = 'coverage_frontier'
+        delete_goal.id = 0
+        delete_goal.action = Marker.DELETE
+        self.goal_pub.publish(delete_goal)
+
+    def _mark_failed_goal(self, why):
+        if self.current_goal is not None:
+            self.bad_goals[tuple(self.current_goal)] = self.map_generation
+        self.get_logger().warn(f'[REPLAN] Goal failed: {why}')
+        self.robot_move(0.0, 0.0)
+        self._clear_path()
+        self.state = 'PLAN'
+
+    def _scan_sectors(self):
+        """Returns nearest front/left/right measured range; inf counts as clear."""
+        if not self.ranges or self.angle_increment is None:
+            return None
+        sectors = {'front': [], 'left': [], 'right': []}
+        for i, distance in enumerate(self.ranges):
+            if math.isnan(distance) or distance < self.min_range:
+                continue
+            if not math.isfinite(distance):
+                distance = self.max_range if math.isinf(distance) and distance > 0 else None
+            if distance is None:
+                continue
+            a = math.atan2(math.sin(self.min_angle + i * self.angle_increment),
+                           math.cos(self.min_angle + i * self.angle_increment))
+            if abs(a) <= math.radians(25):
+                sectors['front'].append(distance)
+            if math.radians(55) <= a <= math.radians(115):
+                sectors['left'].append(distance)
+            if -math.radians(115) <= a <= -math.radians(55):
+                sectors['right'].append(distance)
+        return {key: min(values) if values else None for key, values in sectors.items()}
+
+    def _follow_wall(self):
+        """Low-speed right-wall following, with front emergency stop and left fallback."""
+        sec = self._scan_sectors()
+        if sec is None or sec['front'] is None:
+            self.robot_move(0.0, 0.0)
+            return
+        front = sec['front']
+        right = sec['right']
+        left = sec['left']
+        if front <= self.front_stop_distance + 0.08:
+            self.robot_move(0.0, 0.30)  # Turn left, do not drive into wall
+            return
+        if right is None and left is None:
+            self.robot_move(0.0, 0.15)
+            return
+        speed = float(self.get_parameter('wall_follow_speed').value)
+        desired = 0.48
+        if right is not None and right < 1.50:
+            # Too far from right wall => negative yaw; too near => positive yaw.
+            turn = float(np.clip(-0.8 * (right - desired), -0.30, 0.30))
+        elif left is not None and left < 1.50:
+            turn = float(np.clip(0.8 * (left - desired), -0.30, 0.30))
+        else:
+            turn = -0.16  # Slowly seek a wall
+        self.robot_move(speed, turn)
+
+    # =======================================================================
+    # NEW: Figure-eight startup and LiDAR-driven exploratory PROBE.
+    # These supplement existing Frontier/A*/wall-follow behavior above.
+    # The original INITIAL_SCAN logic remains in timer_cb, but is bypassed
+    # when INITIAL_8 is active. Neither requires a fixed world waypoint.
+    # =======================================================================
+
+    def _scan_ray(self, angle):
+        """Get measured range near a robot-relative angle (radians).
+
+        Only finite measurements within LaserScan limits, or +inf as a
+        VERIFIED Gazebo no-hit to range_max, count as usable observations.
+        Negative infinity, NaN and out-of-range finite readings are invalid.
+        """
+        if not self.ranges or self.angle_increment is None or self.angle_increment == 0:
+            return None
+        a = math.atan2(math.sin(angle), math.cos(angle))
+        index = int(round((a - self.min_angle) / self.angle_increment))
+        if not 0 <= index < len(self.ranges):
+            # For a full 360-degree lidar, unwrap across the boundary.
+            span = abs(self.angle_increment) * len(self.ranges)
+            if abs(span - 2.0 * math.pi) > 0.10:
+                return None
+            index %= len(self.ranges)
+        value = self.ranges[index]
+        if math.isinf(value) and value > 0:
+            return self.max_range
+        if not math.isfinite(value) or not self.min_range <= value <= self.max_range:
+            return None
+        return value
+
+    def _corridor_from_scan(self, direction, distance, clearance=None):
+        """Check a finite swept corridor ahead, including robot half-width.
+
+        Scan points are tested against the future center-line capsule, not
+        just the beam at the heading. Invalid rays fail closed if too many.
+        This is a *local* sensor check, not a replacement for map collision.
+        """
+        if clearance is None:
+            clearance = float(self.get_parameter('probe_clearance').value)
+        if not self.ranges or self.max_range is None or self.max_range <= 0:
+            return False
+        # Sensor visibility must extend beyond the intended stopping envelope.
+        if self.max_range < distance + clearance + 0.05:
+            return False
+        # Sampling angularly across sector spans the near footprint as well.
+        half_angle = math.atan2(clearance, max(0.10, distance)) + 0.08
+        # Avoid using a narrow slit as proof of robot-width clearance.
+        half_angle = max(half_angle, math.radians(18))
+        n = max(11, int(math.ceil(2*half_angle / max(abs(self.angle_increment), 0.012))))
+        usable = 0
+        for k in range(n + 1):
+            angle = direction - half_angle + 2.0 * half_angle * k / n
+            measured = self._scan_ray(angle)
+            if measured is None:
+                continue
+            usable += 1
+            # Where is first detected object relative to proposed path axis?
+            diff = math.atan2(math.sin(angle - direction), math.cos(angle - direction))
+            forward = measured * math.cos(diff)
+            lateral = abs(measured * math.sin(diff))
+            if -clearance < forward < distance + clearance and lateral < clearance:
+                return False
+            # In very near field, guard against angular sampling gaps.
+            if measured < clearance + 0.03:
+                return False
+        return usable >= 0.90 * (n + 1)
+
+    def _figure8_safe(self, sign):
+        """Check near surroundings and the initial arc before driving.
+
+        Turning in a truly narrow spawn is NOT forced: skip the figure-eight
+        if the swept space is not observed as free by LiDAR.
+        """
+        clearance = float(self.get_parameter('figure8_min_clearance').value)
+        # Keep the whole immediate turning footprint clear.
+        for deg in range(-180, 180, 12):
+            d = self._scan_ray(math.radians(deg))
+            if d is None or d < clearance:
+                return False
+        # Check two headings bracketing the arc's initial direction.
+        direction = math.radians(22 if sign > 0 else -22)
+        return self._corridor_from_scan(direction, 0.35, clearance=0.22)
+
+    def _run_initial_figure8(self, now):
+        """Draw two small opposite-signed circular lobes using odometry yaw.
+
+        Relative velocity arcs, not fixed (x,y) waypoints. If blocked, skip
+        the remaining lobes and continue normal mapping instead of colliding.
+        """
+        if self.yaw is None:
+            self.robot_move(0.0, 0.0)
+            return
+        if self.figure8_finished_map_seq is not None:
+            self.robot_move(0.0, 0.0)
+            # Wait for at least one fresh /map once the exercise finishes.
+            if self.map_seq > self.figure8_finished_map_seq:
+                self.get_logger().debug('Initial figure-eight complete; entering PLAN')
+                self.state = 'PLAN'
+            return
+        if self.figure8_started is None:
+            self.figure8_started = now
+            self.get_logger().debug('Initial figure-eight: two opposite circular arcs')
+        if self.figure8_prev_yaw is None:
+            self.figure8_prev_yaw = self.yaw
+        delta = math.atan2(math.sin(self.yaw - self.figure8_prev_yaw),
+                           math.cos(self.yaw - self.figure8_prev_yaw))
+        self.figure8_prev_yaw = self.yaw
+        sign = 1 if self.figure8_lobe == 0 else -1
+        self.figure8_lobe_yaw += max(0.0, sign * delta)
+        if self.figure8_lobe_yaw >= 2*math.pi - math.radians(8):
+            self.figure8_lobe += 1
+            self.figure8_lobe_yaw = 0.0
+            self.robot_move(0.0, 0.0)
+            self.get_logger().debug(f'Initial figure-eight lobe {self.figure8_lobe}/2 complete')
+            if self.figure8_lobe >= 2:
+                self.figure8_finished_map_seq = self.map_seq
+            return
+        # A maximum runtime guards against slipping in place forever.
+        if (now - self.figure8_started).nanoseconds / 1e9 > 55.0:
+            self.get_logger().warn('Initial figure-eight timeout; continuing to PLAN')
+            self.robot_move(0.0, 0.0)
+            self.figure8_finished_map_seq = self.map_seq
+            return
+        if not self._figure8_safe(sign):
+            self.robot_move(0.0, 0.0)
+            self.figure8_fallback = True
+            self.get_logger().warn('Insufficient space for figure-eight; skipping remaining arcs')
+            self.figure8_finished_map_seq = self.map_seq
+            return
+        self.robot_move(float(self.get_parameter('figure8_speed').value),
+                        sign * float(self.get_parameter('figure8_turn_rate').value))
+
+    def _probe_known_obstacle_clear(self, origin, world_heading, distance):
+        """Allow unknown map cells for probing, but NEVER cross a known obstacle.
+
+        Unlike the A* inflated mask, this deliberately does not reject -1.
+        Test a swept corridor with the robot footprint around its centerline.
+        """
+        if self.map_grid is None or self.map_resolution is None:
+            return False
+        clearance = float(self.get_parameter('probe_clearance').value)
+        nx = max(1, int(math.ceil(distance / (self.map_resolution * 0.5))))
+        ny = max(1, int(math.ceil(clearance / self.map_resolution)))
+        perp_x, perp_y = -math.sin(world_heading), math.cos(world_heading)
+        for i in range(nx + 1):
+            r = distance * i / nx
+            cx = origin[0] + r*math.cos(world_heading)
+            cy = origin[1] + r*math.sin(world_heading)
+            for j in range(-ny, ny + 1):
+                off = clearance * j / ny
+                cell = self.world_2_map(cx + off*perp_x, cy + off*perp_y)
+                if cell is not None and self.map_grid[cell[1], cell[0]] > 0:
+                    return False
+        return True
+
+    def _probe_unknown_gain(self, world_heading, origin):
+        """Sample *unknown* cells along the sensor view corridor in map frame.
+
+        Existing occupied cells block the projected rays; this does not
+        modify OccupancyGrid and does not mark unknown as traversable.
+        """
+        if self.map_grid is None or self.map_resolution is None:
+            return 0
+        score = 0
+        max_distance = min(float(self.get_parameter('information_radius').value) + 0.6,
+                           self.max_range - 0.30)
+        for offset in (-0.20, -0.10, 0.0, 0.10, 0.20):
+            heading = world_heading + offset
+            for step in range(2, int(max_distance / 0.08) + 1):
+                r = step * 0.08
+                cell = self.world_2_map(origin[0] + r*math.cos(heading),
+                                        origin[1] + r*math.sin(heading))
+                if cell is None:
+                    break
+                val = self.map_grid[cell[1], cell[0]]
+                if val > 0:
+                    break
+                if val == -1:
+                    score += 1
+        return score
+
+    def _choose_probe(self):
+        """Select a locally open LiDAR heading looking into unknown space."""
+        pose = self.get_robot_pose_in_map()
+        if pose is None:
+            return None
+        x, y, yaw = pose
+        if self.probe_attempt_generation != self.map_generation:
+            self.probe_attempt_generation = self.map_generation
+            self.probe_attempts = 0
+        if self.probe_attempts >= 5:
+            return None
+        if (self.last_probe_map_pos is not None
+                and self.map_generation == self.last_probe_map_gen
+                and math.hypot(x-self.last_probe_map_pos[0],
+                               y-self.last_probe_map_pos[1]) < 0.12):
+            return None
+        horizon = float(self.get_parameter('probe_horizon').value)
+        best = None
+        # Search all headings, allowing turn-in-place before a probe.
+        for degrees in range(-180, 180, 10):
+            rel = math.radians(degrees)
+            if not self._corridor_from_scan(rel, horizon):
+                continue
+            direction = yaw + rel
+            if not self._probe_known_obstacle_clear((x, y), direction, horizon):
+                continue
+            gain = self._probe_unknown_gain(direction, (x, y))
+            if gain < int(self.get_parameter('probe_min_gain').value):
+                continue
+            # Mild turning penalty; visibility/unknown yield dominate.
+            value = gain - 3.0 * abs(rel)
+            if best is None or value > best[0]:
+                best = (value, direction, gain)
+        return best
+
+    def _publish_probe(self, direction=None):
+        marker = Marker()
+        marker.header.frame_id = 'map'
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.ns = 'lidar_probe'
+        marker.id = 0
+        if direction is None:
+            marker.action = Marker.DELETE
+        else:
+            pose = self.get_robot_pose_in_map()
+            if pose is None:
+                return
+            marker.action = Marker.ADD
+            marker.type = Marker.ARROW
+            marker.pose.orientation.w = 1.0
+            start = Point(x=pose[0], y=pose[1], z=0.12)
+            distance = float(self.get_parameter('probe_horizon').value)
+            end = Point(x=pose[0]+distance*math.cos(direction),
+                        y=pose[1]+distance*math.sin(direction), z=0.12)
+            marker.points = [start, end]
+            marker.scale.x, marker.scale.y, marker.scale.z = 0.04, 0.09, 0.09
+            marker.color.r, marker.color.g, marker.color.b, marker.color.a = 0.1, 0.7, 1.0, 1.0
+        self.probe_pub.publish(marker)
+
+    def _begin_probe(self, choice, now):
+        _, heading, gain = choice
+        pose = self.get_robot_pose_in_map()
+        if pose is None:
+            return False
+        self.probe_heading = math.atan2(math.sin(heading), math.cos(heading))
+        self.probe_origin = pose[:2]
+        self.probe_step_origin = pose[:2]
+        self.probe_start_time = now
+        self.probe_start_generation = self.map_generation
+        self.probe_attempts += 1
+        self.last_probe_map_pos = pose[:2]
+        self.last_probe_map_gen = self.map_generation
+        self._publish_probe(self.probe_heading)
+        self.state = 'PROBE_ALIGN'
+        self.get_logger().info(f'[PROBE] heading={math.degrees(self.probe_heading):.0f}deg, gain={gain}')
+        return True
+
+    def _run_probe(self, now):
+        pose = self.get_robot_pose_in_map()
+        if pose is None or self.probe_heading is None:
+            self.robot_move(0.0, 0.0)
+            self._publish_probe(None)
+            self.state = 'PLAN'
+            return
+        x, y, yaw = pose
+        error = math.atan2(math.sin(self.probe_heading-yaw),
+                           math.cos(self.probe_heading-yaw))
+        if self.probe_start_time is not None and (
+                now - self.probe_start_time).nanoseconds / 1e9 > 25.0:
+            self.robot_move(0.0, 0.0)
+            self._publish_probe(None)
+            self.state = 'PLAN'
+            self.get_logger().info('PROBE time limit; returning to PLAN')
+            return
+        if self.state == 'PROBE_ALIGN':
+            if abs(error) > math.radians(7):
+                # Rotation alone is permitted when the local footprint is clear.
+                if any(self._scan_ray(math.radians(d)) is None or
+                       self._scan_ray(math.radians(d)) < 0.24
+                       for d in range(-180, 180, 15)):
+                    self.robot_move(0.0, 0.0)
+                    self._publish_probe(None)
+                    self.state = 'PLAN'
+                    return
+                self.robot_move(0.0, float(np.clip(1.3*error, -0.40, 0.40)))
+                return
+            self.robot_move(0.0, 0.0)
+            self.probe_step_origin = (x, y)
+            self.state = 'PROBE_ADVANCE'
+            return
+        # LiDAR remains the primary immediate collision guardian.
+        if (not self._corridor_from_scan(error, float(self.get_parameter('probe_horizon').value))
+                or not self._probe_known_obstacle_clear((x, y), self.probe_heading,
+                    float(self.get_parameter('probe_horizon').value))):
+            self.robot_move(0.0, 0.0)
+            self.get_logger().debug('PROBE stopped by LiDAR corridor check')
+            self._publish_probe(None)
+            self.state = 'PLAN'
+            return
+        overall = math.hypot(x-self.probe_origin[0], y-self.probe_origin[1])
+        step_progress = math.hypot(x-self.probe_step_origin[0],
+                                   y-self.probe_step_origin[1])
+        if (overall >= float(self.get_parameter('probe_max_distance').value)
+                or self.map_generation != self.probe_start_generation):
+            self.robot_move(0.0, 0.0)
+            self.get_logger().debug(f'PROBE completed at {overall:.2f} m; replanning')
+            self._publish_probe(None)
+            self.state = 'PLAN'
+            return
+        if step_progress >= float(self.get_parameter('probe_step').value):
+            self.robot_move(0.0, 0.0)
+            self.probe_step_origin = (x, y)
+            self.get_logger().debug(f'PROBE advanced {overall:.2f} m; fresh scan checked')
+            return
+        # If heading drifts, steer gently without cutting out side clearance.
+        if abs(error) > math.radians(25):
+            self.robot_move(0.0, float(np.clip(error, -0.30, 0.30)))
+        else:
+            self.robot_move(float(self.get_parameter('probe_speed').value),
+                            float(np.clip(1.0*error, -0.25, 0.25)))
+
+    def _segment_clear(self, a, b):
+        """Check actual shortcut on inflated grid; prevents cutting corners."""
+        if self.passable_mask is None:
+            self._build_passable_mask()
+        dist = math.hypot(b[0] - a[0], b[1] - a[1])
+        count = max(1, math.ceil(dist / (self.map_resolution * 0.5)))
+        for k in range(count + 1):
+            t = k / count
+            cell = self.world_2_map(a[0] + t * (b[0] - a[0]),
+                                    a[1] + t * (b[1] - a[1]))
+            if not self._safe_cell(cell):
+                return False
+        return True
+
+    def _follow_with_lookahead(self):
+        """Skip unnecessary corners when a short straight shortcut is clear."""
+        pose = self.get_robot_pose_in_map()
+        if pose is None or not self.current_path:
+            self.robot_move(0.0, 0.0)
+            return False
+        rx, ry, _ = pose
+        # ORIGINAL: final goal tolerance was 0.12 m (too generous).
+        if math.hypot(rx - self.current_goal[0], ry - self.current_goal[1]) < float(self.get_parameter('goal_tolerance').value):
+            self.robot_move(0.0, 0.0)
+            return True
+        # Only consider a local 0.35m lookahead; check shortcuts on inflated map.
+        current_index = self.path_index
+        lookahead_index = current_index
+        for j in range(current_index, len(self.current_path)):
+            wp = self.current_path[j]
+            if math.hypot(wp[0] - rx, wp[1] - ry) > 0.35:
+                break
+            if self._segment_clear((rx, ry), wp):
+                lookahead_index = j
+        self.path_index = lookahead_index
+        target = self.current_path[self.path_index]
+        if not self._segment_clear((rx, ry), target):
+            self._mark_failed_goal('current local segment is blocked')
+            return False
+        # NEW: the last waypoint is the actual goal, so apply strict 5 cm tolerance.
+        # ORIGINAL: if self.move_to_map_target(*target):
+        final_waypoint = self.path_index == len(self.current_path) - 1
+        waypoint_tolerance = (float(self.get_parameter('goal_tolerance').value)
+                              if final_waypoint else 0.08)
+        if self.move_to_map_target(*target, tolerance=waypoint_tolerance):
+            self.path_index += 1
+            if self.path_index >= len(self.current_path):
+                # ORIGINAL: if math.hypot(rx - self.current_goal[0], ry - self.current_goal[1]) < 0.12:
+                if math.hypot(rx - self.current_goal[0], ry - self.current_goal[1]) < float(self.get_parameter('goal_tolerance').value):
+                    return True
+                self.path_index = len(self.current_path) - 1
+        return False
+
+    def timer_cb(self):
+        """Non-blocking 10Hz state machine; map callbacks continue during movement."""
+        if self.last_scan_time is None or self.last_odom_time is None or self.map_grid is None:
+            self.robot_move(0.0, 0.0)
+            return
+        now = self.get_clock().now()
+        if ((now - self.last_scan_time).nanoseconds > 1_000_000_000 or
+                (now - self.last_odom_time).nanoseconds > 1_000_000_000):
+            self.robot_move(0.0, 0.0)
+            self.get_logger().warn('Stale LiDAR or odometry', throttle_duration_sec=2)
+            return
+
+        if self.state == 'INITIAL_8':
+            self._run_initial_figure8(now)
+            return
+
+        if self.state == 'INITIAL_SCAN':
+            # 360-degree sweep: integrate wrapped odometry yaw, not final-start difference.
+            if self.yaw is None:
+                self.robot_move(0.0, 0.0)
+                return
+            if self.yaw_previous is None:
+                self.yaw_previous = self.yaw
+            dyaw = math.atan2(math.sin(self.yaw - self.yaw_previous),
+                              math.cos(self.yaw - self.yaw_previous))
+            self.yaw_accumulated += abs(dyaw)
+            self.yaw_previous = self.yaw
+            if self.yaw_accumulated < 2 * math.pi:
+                self.robot_move(0.0, float(self.get_parameter('initial_turn_speed').value))
+                return
+            self.robot_move(0.0, 0.0)
+            if self.initial_scan_map_seq is None:
+                self.initial_scan_map_seq = self.map_seq
+                self.get_logger().debug('Initial 360-degree scan finished; waiting for fresh /map')
+            if self.map_seq > self.initial_scan_map_seq:
+                self.state = 'PLAN'
+                self.get_logger().debug('Initial mapping complete; entering PLAN')
+            return
+
+        if self.state == 'PLAN':
+            self.robot_move(0.0, 0.0)
+            selected = self._select_coverage_goal()
+            if selected is None:
+                probe = self._choose_probe()
+                if probe is not None and self._begin_probe(probe, now):
+                    return
+                if self.wall_episodes >= self.max_wall_episodes:
+                    self.state = 'DONE'
+                    self.get_logger().warn('No reachable new frontier after recovery; exploration stopped')
+                    return
+                self.state = 'WALL_FOLLOW'
+                if self.wall_start_time is None:
+                    self.wall_start_time = now
+                self.wall_last_replan_seq = self.map_seq
+                self.wall_last_replan_generation = self.map_generation
+                self.get_logger().info('[WALL_FOLLOW] No feasible Frontier or Probe; searching for new view')
+                return
+            cell, path, gain, dist, utility = selected
+            self.wall_episodes = 0
+            self.wall_start_time = None
+            self.current_goal = self.map_to_world(cell)
+            self.full_path = [self.map_to_world(c) for c in path]
+            self.current_path = [self.map_to_world(c) for c in self.simplify_path(path)]
+            self.path_index = 0
+            self.active_cell_path = path
+            self._publish_path(path)
+            self._publish_goal(self.current_goal)
+            self.last_path_publish_time = now
+            self.last_goal_generation = self.map_generation
+            self.plan_generation = self.map_generation
+            self.last_goal_start_time = now
+            self.stuck_check_time = now
+            pose = self.get_robot_pose_in_map()
+            self.stuck_check_pos = pose[:2] if pose else None
+            self.state = 'NAVIGATE'
+            self.get_logger().info(
+                f'[A*] GOAL ({self.current_goal[0]:.2f}, {self.current_goal[1]:.2f}) m, '
+                f'path={dist:.2f}m, gain={gain}')
+            return
+
+        if self.state == 'NAVIGATE':
+            # Refresh RViz path even if Path display was added after planning.
+            if (self.active_cell_path and self.last_path_publish_time is not None
+                    and (now - self.last_path_publish_time).nanoseconds > 2_000_000_000):
+                self._publish_path(self.active_cell_path)
+                self._publish_goal(self.current_goal)
+                self.last_path_publish_time = now
+            sec = self._scan_sectors()
+            if sec is None or sec['front'] is None:
+                self.robot_move(0.0, 0.0)
+                return
+            if sec['front'] <= self.front_stop_distance:
+                self._mark_failed_goal(f'front obstacle at {sec["front"]:.2f}m')
+                return
+            # Map updates happen independently. We retain active Goal, but re-check
+            # whether it is still safe when SLAM publishes a different map.
+            if self.plan_generation != self.map_generation:
+                self.plan_generation = self.map_generation
+                if self.passable_mask is None:
+                    self._build_passable_mask()
+                goal_cell = self.world_2_map(*self.current_goal)
+                if not self._safe_cell(goal_cell):
+                    self._mark_failed_goal('goal became occupied or too close to obstacles')
+                    return
+            pose = self.get_robot_pose_in_map()
+            if pose is not None and self.stuck_check_time is not None:
+                duration = (now - self.stuck_check_time).nanoseconds / 1e9
+                if duration > 20.0:
+                    progressed = (self.stuck_check_pos is not None and
+                                  math.hypot(pose[0] - self.stuck_check_pos[0],
+                                             pose[1] - self.stuck_check_pos[1]) > 0.08)
+                    # Avoid classifying a normal, slow turning maneuver as stuck.
+                    if not progressed:
+                        self.get_logger().warn('No progress in 20s; try a different frontier')
+                        self._mark_failed_goal('navigation stagnant')
+                        return
+                    self.stuck_check_time = now
+                    self.stuck_check_pos = pose[:2]
+            if self._follow_with_lookahead():
+                self.robot_move(0.0, 0.0)
+                # ORIGINAL: self.get_logger().info(f'Goal reached: {self.current_goal}')
+                reached_pose = self.get_robot_pose_in_map()
+                if reached_pose is not None:
+                    self.get_logger().info(
+                        f'[ARRIVED] target=({self.current_goal[0]:.2f}, {self.current_goal[1]:.2f}) m, '
+                        f'actual=({reached_pose[0]:.2f}, {reached_pose[1]:.2f}) m; '
+                        f'observing >=5s')
+                else:
+                    self.get_logger().info(f'[ARRIVED] target={self.current_goal}; observing >=5s')
+                self.completed_goals.append(self.current_goal)
+                self.completed_goal_generations.append((self.current_goal, self.map_generation))
+                self.last_goal = self.current_goal
+                self._clear_path()
+                self.state = 'OBSERVE'
+                self.observe_start_time = now
+                self.observe_map_seq = self.map_seq
+            return
+
+        if self.state == 'OBSERVE':
+            self.robot_move(0.0, 0.0)
+            waiting = (now - self.observe_start_time).nanoseconds / 1e9
+            # ORIGINAL: a single fresh map immediately ended OBSERVE.
+            # if self.map_seq > self.observe_map_seq or waiting > float(
+            #         self.get_parameter('observe_timeout').value):
+            min_wait = float(self.get_parameter('observe_min_wait').value)
+            max_wait = max(min_wait, float(self.get_parameter('observe_timeout').value))
+            fresh_map = self.map_seq > self.observe_map_seq
+            if waiting >= min_wait and (fresh_map or waiting >= max_wait):
+                self.get_logger().info(
+                    f'[PLAN] Stationary observation finished ({waiting:.1f}s); selecting next goal')
+                self.state = 'PLAN'
+            return
+
+        if self.state in ('PROBE_ALIGN', 'PROBE_ADVANCE'):
+            self._run_probe(now)
+            return
+
+        if self.state == 'WALL_FOLLOW':
+            # Always process new /map messages; check new frontiers at each fresh map.
+            # ORIGINAL: replan on every /map message, even if map is unchanged.
+            # if self.map_seq > self.wall_last_replan_seq:
+            # NEW: replan only when map content actually changed.
+            if self.map_generation > self.wall_last_replan_generation:
+                self.wall_last_replan_generation = self.map_generation
+                self.wall_last_replan_seq = self.map_seq
+                self.robot_move(0.0, 0.0)
+                # Replan from next timer tick; if still none, recover again.
+                self.state = 'PLAN'
+                return
+            wall_elapsed = (now - self.wall_start_time).nanoseconds / 1e9
+            if wall_elapsed > float(self.get_parameter('wall_follow_limit').value):
+                self.robot_move(0.0, 0.0)
+                self.get_logger().warn('Wall-following time limit reached')
+                self.wall_episodes += 1
+                self.wall_start_time = None
+                self.state = 'PLAN'
+                return
+            self._follow_wall()
+            return
+
+        if self.state == 'DONE':
+            self.robot_move(0.0, 0.0)
+
+def main(args=None):
+    rclpy.init(args=args)
+
+    task1 = Task1()
+
+    try:
+        rclpy.spin(task1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        task1.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
