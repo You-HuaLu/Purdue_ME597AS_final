@@ -1,32 +1,3 @@
-#!/usr/bin/env python3
-"""
-ME597 Final Project - Task 1: autonomous exploration / mapping (clean v20).
-
-Pipeline
-  INITIAL_8 : two opposite circular lobes (figure-eight) to seed the map.
-  PLAN      : 1) BREAKTHROUGH - if an open LiDAR heading looks into a lot of
-                 unknown from right here, drive into it (PROBE). slam_toolbox
-                 never marks +inf beams free, so long corridors leave an unknown
-                 wedge that only driving into it can clear.
-              2) GOAL - nearest reachable frontier farther than
-                 min_goal_distance (slam_toolbox adds a scan only after 0.5 m /
-                 0.5 rad). Tiers: high-gain frontier > any frontier > any unknown
-                 > short frontier.
-              3) NUDGE  - map stale and nothing to do: turn > 0.5 rad and back
-                 so SLAM integrates a new scan.
-              4) IDLE   - wait for the next map change, then PLAN again.
-  NAVIGATE  : pure pursuit on the A* path (TB3 waffle inflated grid).
-  PROBE     : straight LiDAR-guarded drive into unknown (align, advance, re-aim).
-
-Safety (TB3 waffle, base_footprint frame: front 0.077, rear 0.205, half width
-0.155, LiDAR at x = -0.064):
-  * in-place rotation only if every LiDAR return is farther than the swept
-    radius from base_footprint (fail-closed: stale / partial scan => no turn);
-    otherwise back off straight away from the nearest return.
-  * forward motion only along segments clear in the inflated map AND not
-    bringing the robot closer to a live LiDAR return inside the margin.
-"""
-
 import heapq
 import json
 import math
